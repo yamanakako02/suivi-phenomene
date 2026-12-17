@@ -77,7 +77,8 @@ const CONFIG = {
   SUPABASE_ANON_KEY: "sb_publishable_w2sTuSS74wB7chicirz0PQ_ccoSWiTW",
   SEUIL_BATTERIE_V: 11.8,  // alerte batterie basse
   SEUIL_SILENCE_MIN: 30,   // alerte si plus de mesure depuis X min
-  RAFRAICHIR_S: 60
+  RAFRAICHIR_S: 60,
+  COUPURE_MIN: 5           // trou de plus de X min = nouveau trait
 };
 
 const DEMO = !CONFIG.SUPABASE_URL || !CONFIG.SUPABASE_ANON_KEY;
@@ -101,7 +102,7 @@ function donneesDemo() {
 
 async function chargerMesures() {
   if (DEMO) return donneesDemo();
-  const url = CONFIG.SUPABASE_URL + "/rest/v1/mesures?select=t,lat,lon,sog,cog,bat_v,etat&order=t.desc&limit=500";
+  const url = CONFIG.SUPABASE_URL + "/rest/v1/mesures?select=t,lat,lon,sog,cog,bat_v,etat,extra&order=t.desc&limit=500";
   const r = await fetch(url, { headers: {
     apikey: CONFIG.SUPABASE_ANON_KEY, Authorization: "Bearer " + token } });
   if (r.status === 401) { deconnecter(); throw new Error("Session expirée"); }
@@ -146,6 +147,24 @@ function afficherApp() {
   setInterval(rafraichir, CONFIG.RAFRAICHIR_S * 1000);
 }
 
+/* ---------- Trace : un trait par sortie ---------- */
+// On coupe le trait si le temps saute, ou si l'état ou le numéro de course change.
+function decouper(mesures) {
+  const segments = [];
+  let prec = null;
+  for (const m of mesures) {
+    if (m.lat == null || m.lon == null) continue;
+    const coupe = !prec ||
+      Math.abs(new Date(prec.t) - new Date(m.t)) > CONFIG.COUPURE_MIN * 60000 ||
+      prec.etat !== m.etat ||
+      (prec.extra || {}).course !== (m.extra || {}).course;
+    if (coupe) segments.push([]);
+    segments[segments.length - 1].push([m.lat, m.lon]);
+    prec = m;
+  }
+  return segments;              // le premier est le plus récent
+}
+
 /* ---------- Affichage ---------- */
 function ageTexte(ms) {
   const m = Math.round(ms / 60000);
@@ -178,12 +197,13 @@ async function rafraichir() {
 
   // Carte : trace + dernière position
   calque.clearLayers();
-  const trace = mesures.filter(m => m.lat != null && m.lon != null).map(m => [m.lat, m.lon]);
-  if (trace.length) {
-    L.polyline(trace, { color: "#4da3ff", weight: 3 }).addTo(calque);
-    L.circleMarker(trace[0], { radius: 8, color: "#fff", fillColor: "#ef5350", fillOpacity: 1 })
+  const segments = decouper(mesures);
+  if (segments.length) {
+    const derniere = segments[0][0];
+    segments.forEach(seg => L.polyline(seg, { color: "#4da3ff", weight: 3 }).addTo(calque));
+    L.circleMarker(derniere, { radius: 8, color: "#fff", fillColor: "#ef5350", fillOpacity: 1 })
       .addTo(calque).bindPopup("Dernière position");
-    carte.setView(trace[0], carte.getZoom() < 12 ? 13 : carte.getZoom());
+    carte.setView(derniere, carte.getZoom() < 12 ? 13 : carte.getZoom());
   }
 
   // Tableau : 20 dernières mesures
