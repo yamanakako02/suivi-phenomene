@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phénomène — suivi</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  :root { --bg:#0f1a24; --card:#16273a; --txt:#e8eef4; --dim:#8da2b5; --ok:#3ecf8e; --warn:#f5a524; --bad:#ef5350; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--txt); }
+  header { padding:10px 14px; display:flex; justify-content:space-between; align-items:center; }
+  header h1 { font-size:18px; margin:0; }
+  #mode { font-size:12px; color:var(--dim); }
+  #login { max-width:340px; margin:60px auto; padding:20px; background:var(--card); border-radius:10px; }
+  #login input, #login button { width:100%; padding:10px; margin-top:10px; border-radius:6px; border:0; font-size:16px; }
+  #login button { background:var(--ok); color:#04210f; font-weight:600; }
+  #err { color:var(--bad); font-size:14px; margin-top:8px; }
+  #app { display:none; }
+  #map { height:45vh; min-height:260px; }
+  .grid { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; padding:10px; }
+  .tuile { background:var(--card); border-radius:8px; padding:10px; }
+  .tuile small { color:var(--dim); display:block; font-size:12px; }
+  .tuile b { font-size:20px; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  #alertes { padding:0 10px; }
+  .alerte { background:#3a1f1f; border-left:4px solid var(--bad); padding:8px 10px; margin-bottom:6px; border-radius:4px; font-size:14px; }
+  table { width:calc(100% - 20px); margin:0 10px 20px; border-collapse:collapse; font-size:13px; }
+  th, td { padding:6px 4px; text-align:left; border-bottom:1px solid #223548; }
+  th { color:var(--dim); font-weight:500; }
+  button.lien { background:none; border:0; color:var(--dim); text-decoration:underline; cursor:pointer; font-size:12px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>⛵ Phénomène</h1>
+  <span><span id="mode"></span> <button class="lien" id="btnQuitter" style="display:none">Quitter</button></span>
+</header>
+
+<!-- Connexion -->
+<div id="login">
+  <b>Connexion</b>
+  <input id="email" type="email" placeholder="E-mail" autocomplete="username">
+  <input id="mdp" type="password" placeholder="Mot de passe" autocomplete="current-password">
+  <button id="btnLogin">Se connecter</button>
+  <div id="err"></div>
+</div>
+
+<!-- Application -->
+<div id="app">
+  <div id="alertes"></div>
+  <div id="map"></div>
+  <div class="grid">
+    <div class="tuile"><small>État</small><b id="vEtat">—</b></div>
+    <div class="tuile"><small>Dernière mesure</small><b id="vAge">—</b></div>
+    <div class="tuile"><small>Cap compas</small><b id="vCap">—</b></div>
+    <div class="tuile"><small>Vitesse fond</small><b id="vSog">—</b></div>
+    <div class="tuile"><small>Batterie 12 V</small><b id="vBat">—</b></div>
+  </div>
+  <table>
+    <thead><tr><th>Heure</th><th>Vitesse</th><th>Cap compas</th><th>Batterie</th><th>État</th></tr></thead>
+    <tbody id="liste"></tbody>
+  </table>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+/* ============================================================
+   CONFIGURATION — à remplir avec les valeurs de ton projet
+   Supabase > Project Settings > API
+   (la clé "anon" est publique, c'est normal. NE JAMAIS mettre
+   la clé "service_role" ici.)
+   Laisse vide pour voir le mode DEMO.
+   ============================================================ */
+const CONFIG = {
+  SUPABASE_URL: "https://vjgsphnxamwomyqqbjua.supabase.co",
+  SUPABASE_ANON_KEY: "sb_publishable_w2sTuSS74wB7chicirz0PQ_ccoSWiTW",
+  SEUIL_BATTERIE_V: 11.8,  // alerte batterie basse
+  SEUIL_SILENCE_MIN: 30,   // alerte si plus de mesure depuis X min
+  RAFRAICHIR_S: 60,
+  COUPURE_MIN: 5           // trou de plus de X min = nouveau trait
+};
+
+const DEMO = !CONFIG.SUPABASE_URL || !CONFIG.SUPABASE_ANON_KEY;
+let token = null, carte = null, calque = null;
+
+const $ = id => document.getElementById(id);
+
+/* ---------- Données ---------- */
+function donneesDemo() {
+  const pts = [], now = Date.now();
+  let lat = 47.50, lon = -3.00;
+  for (let i = 120; i >= 0; i--) {
+    lat += 0.0004 + Math.sin(i / 9) * 0.0002;
+    lon += 0.0005 + Math.cos(i / 11) * 0.0002;
+    pts.push({ t: new Date(now - i * 60000).toISOString(), lat, lon,
+      sog: +(4.5 + Math.sin(i / 7)).toFixed(1), cog: Math.round(40 + Math.sin(i / 5) * 15),
+      bat_v: +(12.6 - i * 0.002).toFixed(2), etat: "croisiere" });
+  }
+  return pts.reverse();   // plus récent en premier
+}
+
+async function chargerMesures() {
+  if (DEMO) return donneesDemo();
+  const url = CONFIG.SUPABASE_URL + "/rest/v1/mesures?select=t,lat,lon,sog,cog,bat_v,etat,extra&order=t.desc&limit=500";
+  const r = await fetch(url, { headers: {
+    apikey: CONFIG.SUPABASE_ANON_KEY, Authorization: "Bearer " + token } });
+  if (r.status === 401) { deconnecter(); throw new Error("Session expirée"); }
+  if (!r.ok) throw new Error("Erreur " + r.status);
+  return r.json();
+}
+
+/* ---------- Connexion ---------- */
+async function seConnecter() {
+  $("err").textContent = "";
+  if (DEMO) { afficherApp(); return; }
+  try {
+    const r = await fetch(CONFIG.SUPABASE_URL + "/auth/v1/token?grant_type=password", {
+      method: "POST",
+      headers: { apikey: CONFIG.SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: $("email").value.trim(), password: $("mdp").value })
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error("E-mail ou mot de passe incorrect");
+    token = j.access_token;
+    sessionStorage.setItem("tok", token);
+    afficherApp();
+  } catch (e) { $("err").textContent = e.message; }
+}
+
+function deconnecter() {
+  token = null; sessionStorage.removeItem("tok");
+  $("app").style.display = "none"; $("login").style.display = "block";
+  $("btnQuitter").style.display = "none";
+}
+
+function afficherApp() {
+  $("login").style.display = "none"; $("app").style.display = "block";
+  $("btnQuitter").style.display = DEMO ? "none" : "inline";
+  if (!carte) {
+    carte = L.map("map").setView([47.5, -3.0], 11);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+      { maxZoom: 18, attribution: "© OpenStreetMap" }).addTo(carte);
+    calque = L.layerGroup().addTo(carte);
+  }
+  rafraichir();
+  setInterval(rafraichir, CONFIG.RAFRAICHIR_S * 1000);
+}
+
+/* ---------- Trace : un trait par sortie ---------- */
+// On coupe le trait si le temps saute, ou si l'état ou le numéro de course change.
+function decouper(mesures) {
+  const segments = [];
+  let prec = null;
+  for (const m of mesures) {
+    if (m.lat == null || m.lon == null) continue;
+    const coupe = !prec ||
+      Math.abs(new Date(prec.t) - new Date(m.t)) > CONFIG.COUPURE_MIN * 60000 ||
+      prec.etat !== m.etat ||
+      (prec.extra || {}).course !== (m.extra || {}).course;
+    if (coupe) segments.push([]);
+    segments[segments.length - 1].push([m.lat, m.lon]);
+    prec = m;
+  }
+  return segments;              // le premier est le plus récent
+}
+
+/* ---------- Affichage ---------- */
+function ageTexte(ms) {
+  const m = Math.round(ms / 60000);
+  if (m < 1) return "à l'instant";
+  if (m < 60) return m + " min";
+  const h = Math.floor(m / 60);
+  return h < 48 ? h + " h " + (m % 60) + " min" : Math.floor(h / 24) + " j";
+}
+
+async function rafraichir() {
+  let mesures;
+  try { mesures = await chargerMesures(); }
+  catch (e) { $("alertes").innerHTML = '<div class="alerte">' + e.message + "</div>"; return; }
+  if (!mesures.length) { $("alertes").innerHTML = '<div class="alerte">Aucune mesure reçue.</div>'; return; }
+
+  const d = mesures[0];
+  const age = Date.now() - new Date(d.t).getTime();
+  const alertes = [];
+
+  $("vEtat").textContent = d.etat || "—";
+  $("vAge").textContent = ageTexte(age);
+  $("vAge").className = age > CONFIG.SEUIL_SILENCE_MIN * 60000 ? "bad" : "ok";
+  $("vSog").textContent = d.sog != null ? d.sog.toFixed(1) + " nd" : "—";
+  $("vCap").textContent = d.extra && d.extra.cap != null ? Math.round(d.extra.cap) + "°" : "—";
+  $("vBat").textContent = d.bat_v != null ? d.bat_v.toFixed(2) + " V" : "—";
+  $("vBat").className = d.bat_v != null && d.bat_v < CONFIG.SEUIL_BATTERIE_V ? "bad" : "ok";
+
+  if (age > CONFIG.SEUIL_SILENCE_MIN * 60000) alertes.push("Plus de mesure depuis " + ageTexte(age));
+  if (d.bat_v != null && d.bat_v < CONFIG.SEUIL_BATTERIE_V) alertes.push("Batterie basse : " + d.bat_v.toFixed(2) + " V");
+  $("alertes").innerHTML = alertes.map(a => '<div class="alerte">⚠ ' + a + "</div>").join("");
+
+  // Carte : trace + dernière position
+  calque.clearLayers();
+  const segments = decouper(mesures);
+  if (segments.length) {
+    const derniere = segments[0][0];
+    segments.forEach(seg => L.polyline(seg, { color: "#4da3ff", weight: 3 }).addTo(calque));
+    L.circleMarker(derniere, { radius: 8, color: "#fff", fillColor: "#ef5350", fillOpacity: 1 })
+      .addTo(calque).bindPopup("Dernière position");
+    carte.setView(derniere, carte.getZoom() < 12 ? 13 : carte.getZoom());
+  }
+
+  // Tableau : 20 dernières mesures
+  $("liste").innerHTML = mesures.slice(0, 20).map(m => {
+    const h = new Date(m.t).toLocaleString("fr-FR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    return "<tr><td>" + h + "</td><td>" + (m.sog != null ? m.sog.toFixed(1) : "—") +
+      "</td><td>" + (m.extra && m.extra.cap != null ? Math.round(m.extra.cap) + "°" : "—") +
+      "</td><td>" + (m.bat_v != null ? m.bat_v.toFixed(2) : "—") +
+      "</td><td>" + (m.etat || "—") + "</td></tr>";
+  }).join("");
+}
+
+/* ---------- Démarrage ---------- */
+$("mode").textContent = DEMO ? "MODE DÉMO" : "";
+$("btnLogin").addEventListener("click", seConnecter);
+$("btnQuitter").addEventListener("click", deconnecter);
+const tokSauve = sessionStorage.getItem("tok");
+if (DEMO) { $("login").querySelector("b").textContent = "Mode démo (aucune configuration)"; }
+else if (tokSauve) { token = tokSauve; afficherApp(); }
+</script>
+</body>
+</html>
